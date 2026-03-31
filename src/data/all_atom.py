@@ -9,18 +9,17 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 Rigid = ru.Rigid
 Rotation = ru.Rotation
 
-# Residue Constants from OpenFold/AlphaFold2.
-IDEALIZED_POS37 = torch.tensor(residue_constants.restype_atom37_rigid_group_positions)#.to(device)
-IDEALIZED_POS37_MASK = torch.any(IDEALIZED_POS37, axis=-1)#.to(device)
-IDEALIZED_POS = torch.tensor(residue_constants.restype_atom14_rigid_group_positions)#.to(device)
-DEFAULT_FRAMES = torch.tensor(residue_constants.restype_rigid_group_default_frame)#.to(device)
-ATOM_MASK = torch.tensor(residue_constants.restype_atom14_mask)#.to(device)
-GROUP_IDX = torch.tensor(residue_constants.restype_atom14_to_rigid_group)#.to(device)
+IDEALIZED_POS37 = torch.tensor(residue_constants.restype_atom37_rigid_group_positions).to(device).float()
+IDEALIZED_POS37_MASK = torch.any(IDEALIZED_POS37, axis=-1).to(device)
+IDEALIZED_POS = torch.tensor(residue_constants.restype_atom14_rigid_group_positions).to(device).float()
+DEFAULT_FRAMES = torch.tensor(residue_constants.restype_rigid_group_default_frame).to(device).float()
+ATOM_MASK = torch.tensor(residue_constants.restype_atom14_mask).to(device).float()
+GROUP_IDX = torch.tensor(residue_constants.restype_atom14_to_rigid_group).to(device).long()
 
-GROUP_IDX_37 = torch.tensor(residue_constants.restype_atom37_to_rigid_group)#.to(device)
-ATOM_MASK_37 = torch.tensor(residue_constants.restype_atom37_mask)#.to(device)
-IDEALIZED_POS_37 = torch.tensor(residue_constants.restype_atom37_rigid_group_positions)#.to(device)
-# restype_atom37_to_rigid_group
+GROUP_IDX_37 = torch.tensor(residue_constants.restype_atom37_to_rigid_group).to(device).long()
+ATOM_MASK_37 = torch.tensor(residue_constants.restype_atom37_mask).to(device).float()
+IDEALIZED_POS_37 = torch.tensor(residue_constants.restype_atom37_rigid_group_positions).to(device).float()
+
 
 def torsion_angles_to_frames(
         r: Rigid,
@@ -188,46 +187,38 @@ def compute_backbone_atom37(bb_rigids,aatypes, torsions):
         bb_rigids,
         torsion_angles,
         aatype,
-        DEFAULT_FRAMES.to(bb_rigids.device))# [*, N, 37]
+        DEFAULT_FRAMES)# [*, N, 37]
     
     atom37_bb_pos = frames_to_atom37_pos(all_frames,aatype)
 
-    atom37_mask = torch.any(atom37_bb_pos, axis=-1)
+    atom37_mask = (torch.sum(torch.abs(atom37_bb_pos), dim=-1) > 1e-6).float()
 
     return atom37_bb_pos, atom37_mask, aatype,0
 
+def frames_to_atom37_pos(r: Rigid, aatype: torch.Tensor):
+    """
+    index instead of one_hot multiplication
+    """
+    group_idx = GROUP_IDX_37[aatype] 
 
-def frames_to_atom37_pos(
-        r: Rigid,
-        aatype: torch.Tensor,
-    ):
-    # [*, N, 37]
-    aatype = aatype.cpu()
-    group_mask = GROUP_IDX_37[aatype, ...]
+    r_tensor = r.to_tensor_7() # [frame_time, L, 8, 7]
+    
+    gather_idx = group_idx.unsqueeze(-1).expand(-1, -1, -1, 7)
+    
+    selected_frames_t7 = torch.gather(r_tensor, 2, gather_idx)
+    
+    selected_frames = ru.Rigid.from_tensor_7_fast(selected_frames_t7)
 
-    # [*, N, 37, 8]
-    group_mask = torch.nn.functional.one_hot(
-        group_mask,
-        num_classes=DEFAULT_FRAMES.shape[-3],
-    ).to(r.device)
+    # IDEALIZED_POS_37 shape: [21, 37, 3] -> [frame_time, L, 37, 3]
+    frame_null_pos = IDEALIZED_POS_37[aatype]
+    
+    pred_positions = selected_frames.apply(frame_null_pos)
 
-    # [*, N, 37, 8]
-    t_atoms_to_global = r[..., None, :] * group_mask
-    # print(t_atoms_to_global)
-    # [*, N, 37]
-    t_atoms_to_global = t_atoms_to_global.map_tensor_fn(
-        lambda x: torch.sum(x, dim=-1)
-    )
-
-    # [*, N, 37, 1]
-    frame_atom_mask = ATOM_MASK_37[aatype, ...].unsqueeze(-1).to(r.device)
-
-    # [*, N, 37, 3]
-    frame_null_pos = IDEALIZED_POS_37[aatype, ...].to(r.device)
-    pred_positions = t_atoms_to_global.apply(frame_null_pos)
+    frame_atom_mask = ATOM_MASK_37[aatype].unsqueeze(-1)
     pred_positions = pred_positions * frame_atom_mask
 
     return pred_positions
+
 
 def calculate_neighbor_angles(R_ac, R_ab):
     """Calculate angles between atoms c <- a -> b.

@@ -18,7 +18,6 @@ from typing import Tuple, Any, Sequence, Callable, Optional
 import numpy as np
 import torch
 
-
 def rot_matmul(
     a: torch.Tensor, 
     b: torch.Tensor
@@ -181,29 +180,26 @@ _QTR_MAT[..., 2, 0] = _to_mat([("bd", 2), ("ac", -2)])
 _QTR_MAT[..., 2, 1] = _to_mat([("cd", 2), ("ab", 2)])
 _QTR_MAT[..., 2, 2] = _to_mat([("aa", 1), ("bb", -1), ("cc", -1), ("dd", 1)])
 
+_QTR_MAT = torch.tensor(_QTR_MAT, dtype=torch.float32)
 
 def quat_to_rot(quat: torch.Tensor) -> torch.Tensor:
-    """
-        Converts a quaternion to a rotation matrix.
-
-        Args:
-            quat: [*, 4] quaternions
-        Returns:
-            [*, 3, 3] rotation matrices
-    """
-    # [*, 4, 4]
-    quat = quat[..., None] * quat[..., None, :]
-
-    # [4, 4, 3, 3]
-    mat = quat.new_tensor(_QTR_MAT, requires_grad=False)
-
-    # [*, 4, 4, 3, 3]
-    shaped_qtr_mat = mat.view((1,) * len(quat.shape[:-2]) + mat.shape)
-    quat = quat[..., None, None] * shaped_qtr_mat
-
-    # [*, 3, 3]
-    return torch.sum(quat, dim=(-3, -4))
-
+    w, x, y, z = torch.unbind(quat, dim=-1)
+    
+    x2 = x * x
+    y2 = y * y
+    z2 = z * z
+    xy = x * y
+    xz = x * z
+    yz = y * z
+    xw = x * w
+    yw = y * w
+    zw = z * w
+    
+    row0 = torch.stack([1 - 2 * (y2 + z2), 2 * (xy - zw), 2 * (xz + yw)], dim=-1)
+    row1 = torch.stack([2 * (xy + zw), 1 - 2 * (x2 + z2), 2 * (yz - xw)], dim=-1)
+    row2 = torch.stack([2 * (xz - yw), 2 * (yz + xw), 1 - 2 * (x2 + y2)], dim=-1)
+    
+    return torch.stack([row0, row1, row2], dim=-2)
 
 def rot_to_quat(
     rot: torch.Tensor,
@@ -223,8 +219,8 @@ def rot_to_quat(
 
     k = (1./3.) * torch.stack([torch.stack(t, dim=-1) for t in k], dim=-2)
 
-    _, vectors = torch.linalg.eigh(k.cpu())
-    return vectors[..., -1].to(k.device)
+    _, vectors = torch.linalg.eigh(k)
+    return vectors[..., -1]
 
 
 _QUAT_MULTIPLY = np.zeros((4, 4, 4))
@@ -250,10 +246,13 @@ _QUAT_MULTIPLY[:, :, 3] = [[ 0, 0, 0, 1],
 
 _QUAT_MULTIPLY_BY_VEC = _QUAT_MULTIPLY[:, 1:, :]
 
+_QUAT_MULTIPLY = torch.tensor(_QUAT_MULTIPLY, dtype=torch.float32)
+_QUAT_MULTIPLY_BY_VEC = torch.tensor(_QUAT_MULTIPLY_BY_VEC, dtype=torch.float32)
+
 
 def quat_multiply(quat1, quat2):
     """Multiply a quaternion by another quaternion."""
-    mat = quat1.new_tensor(_QUAT_MULTIPLY)
+    mat = _QUAT_MULTIPLY.to(device=quat1.device, dtype=quat1.dtype)
     reshaped_mat = mat.view((1,) * len(quat1.shape[:-1]) + mat.shape)
     return torch.sum(
         reshaped_mat *
@@ -265,7 +264,7 @@ def quat_multiply(quat1, quat2):
 
 def quat_multiply_by_vec(quat, vec):
     """Multiply a quaternion by a pure-vector quaternion."""
-    mat = quat.new_tensor(_QUAT_MULTIPLY_BY_VEC)
+    mat = _QUAT_MULTIPLY_BY_VEC.to(device=quat.device, dtype=quat.dtype)
     reshaped_mat = mat.view((1,) * len(quat.shape[:-1]) + mat.shape)
     return torch.sum(
         reshaped_mat *
@@ -321,12 +320,6 @@ class Rotation:
             raise ValueError(
                 "Incorrectly shaped rotation matrix or quaternion"
             )
-
-        # Force full-precision
-        if(quats is not None):
-            quats = quats.type(torch.float32)
-        if(rot_mats is not None):
-            rot_mats = rot_mats.type(torch.float32)
 
         if(quats is not None and normalize_quats):
             quats = quats / torch.linalg.norm(quats, dim=-1, keepdim=True)
@@ -959,6 +952,13 @@ class Rigid:
             self._rots[index],
             self._trans[index + (slice(None),)],
         )
+        
+    @staticmethod
+    def from_tensor_7_fast(t):
+        return Rigid(
+            Rotation(quats=t[..., :4], normalize_quats=False), 
+            t[..., 4:]
+        )
 
     def __mul__(self,
         right: torch.Tensor,
@@ -1035,6 +1035,9 @@ class Rigid:
                 The stored translation
         """
         return self._trans
+    
+    def get_quats(self) -> torch.Tensor:
+        return self._rots.get_quats()
 
     def compose_q_update_vec(self, 
         q_update_vec: torch.Tensor,
@@ -1196,20 +1199,9 @@ class Rigid:
         trans = t[..., :3, 3]
         
         return Rigid(rots, trans)
-
+    
     def to_tensor_7(self) -> torch.Tensor:
-        """
-            Converts a transformation to a tensor with 7 final columns, four 
-            for the quaternion followed by three for the translation.
-
-            Returns:
-                A [*, 7] tensor representation of the transformation
-        """
-        tensor = self._trans.new_zeros((*self.shape, 7))
-        tensor[..., :4] = self._rots.get_quats()
-        tensor[..., 4:] = self._trans
-
-        return tensor
+        return torch.cat([self._rots.get_quats(), self._trans], dim=-1)
 
     @staticmethod
     def from_tensor_7(
@@ -1228,7 +1220,7 @@ class Rigid:
         )
 
         return Rigid(rots, trans)
-
+    
     @staticmethod
     def from_3_points(
         p_neg_x_axis: torch.Tensor, 
@@ -1236,43 +1228,22 @@ class Rigid:
         p_xy_plane: torch.Tensor, 
         eps: float = 1e-8
     ):
-        """
-            Implements algorithm 21. Constructs transformations from sets of 3 
-            points using the Gram-Schmidt algorithm.
+        v1 = origin - p_neg_x_axis  
+        v2 = p_xy_plane - origin
 
-            Args:
-                p_neg_x_axis: [*, 3] coordinates
-                origin: [*, 3] coordinates used as frame origins
-                p_xy_plane: [*, 3] coordinates
-                eps: Small epsilon value
-            Returns:
-                A transformation object of shape [*]
-        """
-        p_neg_x_axis = torch.unbind(p_neg_x_axis, dim=-1)
-        origin = torch.unbind(origin, dim=-1)
-        p_xy_plane = torch.unbind(p_xy_plane, dim=-1)
+        e0 = v1 / (torch.norm(v1, dim=-1, keepdim=True) + eps)
 
-        e0 = [c1 - c2 for c1, c2 in zip(origin, p_neg_x_axis)]
-        e1 = [c1 - c2 for c1, c2 in zip(p_xy_plane, origin)]
+        # the Gram-Schmidt algorithm
+        dot = torch.sum(e0 * v2, dim=-1, keepdim=True)
+        v2_orthogonal = v2 - e0 * dot
+        e1 = v2_orthogonal / (torch.norm(v2_orthogonal, dim=-1, keepdim=True) + eps)
 
-        denom = torch.sqrt(sum((c * c for c in e0)) + eps)
-        e0 = [c / denom for c in e0]
-        dot = sum((c1 * c2 for c1, c2 in zip(e0, e1)))
-        e1 = [c2 - c1 * dot for c1, c2 in zip(e0, e1)]
-        denom = torch.sqrt(sum((c * c for c in e1)) + eps)
-        e1 = [c / denom for c in e1]
-        e2 = [
-            e0[1] * e1[2] - e0[2] * e1[1],
-            e0[2] * e1[0] - e0[0] * e1[2],
-            e0[0] * e1[1] - e0[1] * e1[0],
-        ]
+        e2 = torch.cross(e0, e1, dim=-1)
 
-        rots = torch.stack([c for tup in zip(e0, e1, e2) for c in tup], dim=-1)
-        rots = rots.reshape(rots.shape[:-1] + (3, 3))
+        rots = torch.stack([e0, e1, e2], dim=-1)
 
         rot_obj = Rotation(rot_mats=rots, quats=None)
-
-        return Rigid(rot_obj, torch.stack(origin, dim=-1))
+        return Rigid(rot_obj, origin)
 
     def unsqueeze(self, 
         dim: int,
